@@ -8,7 +8,7 @@ import pandas as pd
 from lifelines import KaplanMeierFitter, WeibullFitter
 from scipy.integrate import quad
 from sklearn.ensemble import HistGradientBoostingClassifier
-from sklearn.metrics import average_precision_score, roc_auc_score
+from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
 
 HORIZON = 30  # predict failure within the next month (time to order parts and book a crew)
 SIGNALS = ["vibration_rms", "bearing_temp_c", "discharge_bar"]
@@ -37,19 +37,38 @@ def feature_cols(t: pd.DataFrame) -> list[str]:
     return ["age_days", "load", "load_ma30", "vib_over_baseline"] + sig
 
 
-def train_risk_model(t: pd.DataFrame, y: pd.Series, seed: int = 0):
+SNAPSHOT_EVERY = 7
+
+
+def train_risk_model(t: pd.DataFrame, y: pd.Series, seed: int = 0, reweight: bool = True):
+    """Gradient-boosted 30-day failure risk.
+
+    Training uses weekly snapshots of healthy days but every pre-failure day, which keeps
+    it fast and reduces autocorrelation. That sampling over-represents failures about 7x,
+    so without correction the model reports inflated probabilities. ``reweight`` gives
+    each sampled healthy day a weight of 1 / sampling rate, so the scores are calibrated
+    30-day probabilities a planner can read at face value."""
     cols = feature_cols(t)
-    # weekly snapshots keep training fast and reduce autocorrelation
-    m = (t["age_days"] % 7 == 0) | (y == 1)
+    m = (t["age_days"] % SNAPSHOT_EVERY == 0) | (y == 1)
+    w = np.where(y[m] == 1, 1.0, float(SNAPSHOT_EVERY)) if reweight else None
     clf = HistGradientBoostingClassifier(max_iter=300, learning_rate=0.06, max_leaf_nodes=31, random_state=seed)
-    clf.fit(t.loc[m, cols], y[m])
+    clf.fit(t.loc[m, cols], y[m], sample_weight=w)
     return clf
+
+
+def expected_calibration_error(y, p, bins: int = 10) -> float:
+    """Mean |observed rate - mean prediction| over equal-count bins, weighted by bin size."""
+    df = pd.DataFrame({"y": np.asarray(y), "p": np.asarray(p)})
+    df["bin"] = pd.qcut(df["p"].rank(method="first"), bins, labels=False)
+    g = df.groupby("bin").agg(y=("y", "mean"), p=("p", "mean"), n=("y", "size"))
+    return float((g["n"] * (g["y"] - g["p"]).abs()).sum() / g["n"].sum())
 
 
 def evaluate_risk(clf, t: pd.DataFrame, y: pd.Series) -> dict:
     p = clf.predict_proba(t[feature_cols(t)])[:, 1]
     return {"auc": round(roc_auc_score(y, p), 4), "avg_precision": round(average_precision_score(y, p), 4),
-            "base_rate": round(float(y.mean()), 4)}
+            "base_rate": round(float(y.mean()), 4), "mean_predicted": round(float(p.mean()), 4),
+            "brier": round(brier_score_loss(y, p), 4), "ece": round(expected_calibration_error(y, p), 4)}
 
 
 def survival_baseline(assets: pd.DataFrame) -> dict:

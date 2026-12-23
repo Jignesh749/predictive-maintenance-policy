@@ -2,7 +2,9 @@ import numpy as np
 import pandas as pd
 
 from pdm.data import generate
-from pdm.model import features, label, optimal_age_replacement, survival_baseline
+from pdm.cli import robustness
+from pdm.model import (evaluate_risk, expected_calibration_error, features, label, optimal_age_replacement,
+                       survival_baseline, train_risk_model)
 from pdm.policy import predictive, simulate
 
 
@@ -50,3 +52,39 @@ def test_age_replacement_interval_is_finite():
     assets, _ = generate(150)
     T, rate = optimal_age_replacement(survival_baseline(assets)["weibull"], 4000, 30000)
     assert 30 < T < 1200 and rate > 0
+
+
+def test_ece_is_zero_for_perfect_calibration_and_large_when_overconfident():
+    rng = np.random.default_rng(0)
+    p = rng.uniform(0, 1, 20000)
+    y = rng.uniform(0, 1, 20000) < p
+    assert expected_calibration_error(y, p) < 0.02
+    assert expected_calibration_error(y, np.clip(p * 2, 0, 1)) > 0.15
+
+
+def _split(n=150):
+    assets, tele = generate(n)
+    t = features(tele)
+    y = label(t, assets)
+    ids = assets.asset_id.to_numpy()
+    tr, te = t.asset_id.isin(ids[: int(0.7 * n)]), t.asset_id.isin(ids[int(0.7 * n):])
+    return t, y, tr, te
+
+
+def test_sampling_weights_calibrate_risk_scores():
+    t, y, tr, te = _split()
+    w = evaluate_risk(train_risk_model(t[tr], y[tr]), t[te], y[te])
+    u = evaluate_risk(train_risk_model(t[tr], y[tr], reweight=False), t[te], y[te])
+    # snapshot sampling inflates scores; weights bring the mean prediction back to the base rate
+    assert u["mean_predicted"] > 1.3 * u["base_rate"]
+    assert abs(w["mean_predicted"] - w["base_rate"]) < abs(u["mean_predicted"] - u["base_rate"])
+    assert w["brier"] < u["brier"]
+
+
+def test_robustness_reports_every_split():
+    assets, tele = generate(120)
+    t = features(tele)
+    r = robustness(assets, t, label(t, assets), 4000, 30000, repeats=2)
+    assert r["repeats"] == 2 and len(r["per_split"]) == 2
+    s = r["summary"]["predictive_saving"]
+    assert s["min"] <= s["mean"] <= s["max"] < 1

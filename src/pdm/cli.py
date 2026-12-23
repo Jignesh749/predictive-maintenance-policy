@@ -74,7 +74,7 @@ def main(argv=None):
     ap.add_argument("--assets", type=int, default=500)
     ap.add_argument("--cost-planned", type=float, default=4_000, help="planned bearing/seal job, CAD")
     ap.add_argument("--cost-failure", type=float, default=30_000, help="unplanned failure incl. downtime, CAD")
-    ap.add_argument("--repeats", type=int, default=10, help="extra pump splits for the robustness check (0 to skip)")
+    ap.add_argument("--repeats", type=int, default=10, help="pump splits for the robustness check (0 to skip)")
     ap.add_argument("--out", default="reports")
     a = ap.parse_args(argv)
     cp, cf = a.cost_planned, a.cost_failure

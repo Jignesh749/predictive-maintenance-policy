@@ -12,7 +12,7 @@ An unplanned pump failure at a refinery, mine or water plant costs far more than
 |---|---|
 | `data.py` | 500 pumps across three Ontario sites with daily telemetry; hidden wear rate varies with model, install quality and load; failure when wear passes a random tolerance; observation window ends on a fixed date (18% still running = censored) |
 | `model.py` | Rolling 7/30-day means and 30-day slopes of each sensor, vibration rise over each pump's own baseline; **Weibull and Kaplan–Meier survival fits with censoring**; classic **age-replacement optimisation**; gradient-boosted 30-day failure-risk model, **reweighted so its scores are calibrated probabilities**; calibration metrics (Brier, ECE) |
-| `policy.py` | Replays held-out pump lives day by day under each strategy (renewal-reward cost per pump-year). Predictive alerts need two consecutive days above threshold to avoid dispatching a crew on one noisy reading |
+| `policy.py` | Replays held-out pump lives day by day under each strategy (renewal-reward cost per pump-year). Predictive alerts need two consecutive days above threshold to avoid dispatching a crew on one noisy reading. An optional repair lead time delays the planned job after the alert |
 | `cli.py` | Train / validation / test split **by pump**. The alert threshold is tuned on validation pumps by cost, not by F1. `--repeats` re-runs everything on 10 pump splits |
 
 ## Results (125 held-out pumps; planned repair $4,000, unplanned failure $30,000)
@@ -44,6 +44,25 @@ An unplanned pump failure at a refinery, mine or water plant costs far more than
 
 The saving stays in a 3-point band (79–82%). The tuned threshold does not: it ranges from 0.5% to 7% across splits. Since savings barely move while the threshold swings, the cost curve looks flat in that range, and the exact threshold matters much less than having one at all. Fix the threshold from a policy discussion with the reliability engineer, not from a single validation set.
 
+### What if the crew can't come the same day? Repair lead time
+
+The table above assumes a planned repair happens on the day the alert fires. In a real plant, parts have to be picked and a crew booked. `--lead-sweep` re-runs the headline split with the repair delayed by *L* days. The alert threshold is re-tuned on validation pumps with the same delay, and any pump that fails while waiting costs the full $30,000:
+
+| Lead time | Tuned threshold | Failures | Planned repairs | Cost per pump-year | Saving vs run to failure | Saving vs fixed interval |
+|---|---|---|---|---|---|---|
+| same day | 1% | 0 | 111 | $3,425 | 82.0% | 60.9% |
+| 7 days | 1% | 0 | 111 | $3,370 | 82.3% | 61.6% |
+| 14 days | 1% | 3 | 108 | $3,899 | 79.5% | 55.5% |
+| 30 days | 0.2% | 3 | 109 | $4,051 | 78.7% | 53.8% |
+| 45 days | 0.1% | 5 | 109 | $4,520 | 76.3% | 48.4% |
+| 60 days | 0.1% | 7 | 106 | $4,729 | 75.2% | 46.0% |
+
+- The alerts fire about 100 days before failure (median life left at repair), so a one-week lead time costs nothing. It lowers cost slightly because pumps run a few more days per repair.
+- The first failures appear at a two-week lead time. Past that, the tuner compensates by alerting on lower risk (1% → 0.1%), which keeps most of the saving: with a two-month wait for parts, predictive still costs 46% less than the fixed calendar.
+- At 45 days the lower threshold chosen on validation pumps did slightly worse on the test pumps than the 30-day setting. The threshold is tuned on only 75 pumps, the same caveat as the split check above.
+- The old threshold grid stopped at 0.2%, and long lead times pushed the tuner to that floor, so the grid now goes down to 0.05%. The headline and ten-split results are unchanged.
+- The fixed interval is booked in advance, so it is not delayed. Crew capacity (several alerts competing for one crew on the same day) is not modelled yet.
+
 `reports/work_order_priority.csv` ranks the fleet by current 30-day failure risk for the maintenance planner.
 
 ## Run it
@@ -51,6 +70,7 @@ The saving stays in a 3-point band (79–82%). The tuned threshold does not: it 
 ```bash
 pip install -e ".[dev]"
 predictive-maintenance-policy --assets 500 --cost-planned 4000 --cost-failure 30000 --repeats 10   # ~45 s
+predictive-maintenance-policy --lead-days 14 --repeats 0   # headline split with a two-week repair lead time
 pytest -q
 ```
 

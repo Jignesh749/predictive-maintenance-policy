@@ -88,3 +88,24 @@ def test_robustness_reports_every_split():
     assert r["repeats"] == 2 and len(r["per_split"]) == 2
     s = r["summary"]["predictive_saving"]
     assert s["min"] <= s["mean"] <= s["max"] < 1
+
+
+def test_repair_lead_time_turns_late_alerts_into_failures():
+    assets = pd.DataFrame({"asset_id": ["A", "B"], "life_days": [100, 200], "failed": [1, 1]})
+    trig = pd.Series({"A": 90.0, "B": 150.0})
+    same_day = simulate(trig, assets, cp=1, cf=10)
+    delayed = simulate(trig, assets, cp=1, cf=10, lead_days=20)   # A's repair lands on day 110, after it failed
+    assert (same_day["failures"], same_day["planned_repairs"]) == (0, 2)
+    assert (delayed["failures"], delayed["planned_repairs"]) == (1, 1)
+    # cost per pump-year: A runs to failure (100 d, cost 10), B repaired on day 170 (cost 1)
+    assert delayed["cost_per_pump_year"] == round(11 / 270 * 365, 2)
+
+
+def test_lead_time_sweep_runs_and_reports_each_lead():
+    from pdm.cli import lead_time_sweep
+    assets, tele = generate(120)
+    t = features(tele)
+    y = label(t, assets)
+    rows = lead_time_sweep(assets, t, y, cp=4000, cf=30000, leads=[0, 30])
+    assert [r["lead_days"] for r in rows] == [0, 30]
+    assert all(0 <= r["failures"] <= assets.failed.sum() for r in rows)

@@ -14,12 +14,16 @@ from .model import (HORIZON, evaluate_risk, feature_cols, features, label, optim
 from .policy import fixed_interval, predictive, run_to_failure, simulate
 
 
-THRESHOLDS = np.round(np.concatenate([[0.002, 0.005], np.arange(0.01, 0.1, 0.01), np.arange(0.1, 0.8, 0.05)]), 3)
+THRESHOLDS = np.round(np.concatenate([[0.0005, 0.001, 0.002, 0.005], np.arange(0.01, 0.1, 0.01), np.arange(0.1, 0.8, 0.05)]), 3)
 
 
-def run(assets, t, y, cp: float, cf: float, split_seed: int = 1, reweight: bool = True) -> dict:
+def run(assets, t, y, cp: float, cf: float, split_seed: int = 1, reweight: bool = True, lead_days: int = 0) -> dict:
     """One train / validation / test split by pump: fit, tune the alert threshold on
-    validation pumps by cost, and score every strategy on the held-out pumps."""
+    validation pumps by cost, and score every strategy on the held-out pumps.
+
+    ``lead_days`` is the delay from a predictive alert to the repair. The threshold is
+    tuned with the same delay, so a longer lead time makes the policy alert earlier.
+    The fixed interval is booked in advance and is not delayed."""
     rng = np.random.default_rng(split_seed)
     ids = assets["asset_id"].to_numpy().copy()
     rng.shuffle(ids)
@@ -34,7 +38,7 @@ def run(assets, t, y, cp: float, cf: float, split_seed: int = 1, reweight: bool 
     # choose the alert threshold on validation pumps by expected cost
     pv = clf.predict_proba(t.loc[va, feature_cols(t)])[:, 1]
     va_assets = assets[assets.asset_id.isin(va_ids)]
-    grid = {th: simulate(predictive(t[va], pv, th), va_assets, cp, cf)["cost_per_pump_year"] for th in THRESHOLDS}
+    grid = {th: simulate(predictive(t[va], pv, th), va_assets, cp, cf, lead_days)["cost_per_pump_year"] for th in THRESHOLDS}
     th = float(min(grid, key=grid.get))
 
     te_assets = assets[assets.asset_id.isin(te_ids)]
@@ -42,7 +46,7 @@ def run(assets, t, y, cp: float, cf: float, split_seed: int = 1, reweight: bool 
     results = {
         "run_to_failure": simulate(run_to_failure(te_assets), te_assets, cp, cf),
         f"fixed_interval_{T_opt}d (Weibull-optimal)": simulate(fixed_interval(te_assets, T_opt), te_assets, cp, cf),
-        f"predictive (p>={th:g} for 2 days)": simulate(predictive(t[te], pt, th), te_assets, cp, cf),
+        f"predictive (p>={th:g} for 2 days)": simulate(predictive(t[te], pt, th), te_assets, cp, cf, lead_days),
     }
     base = results["run_to_failure"]["cost_per_pump_year"]
     for r in results.values():
@@ -69,12 +73,29 @@ def robustness(assets, t, y, cp: float, cf: float, repeats: int) -> dict:
     return {"repeats": repeats, "summary": summary, "per_split": df.round(4).to_dict(orient="records")}
 
 
+def lead_time_sweep(assets, t, y, cp: float, cf: float, leads: list[int], split_seed: int = 1) -> list[dict]:
+    """Predictive policy when the repair happens `lead` days after the alert.
+    The headline assumes a same-day repair; real plants need days to weeks."""
+    rows = []
+    for lead in leads:
+        r = run(assets, t, y, cp, cf, split_seed=split_seed, lead_days=lead)
+        rtf, fixed, pred = r["results"].values()
+        rows.append({"lead_days": lead, "threshold": r["threshold"], "failures": pred["failures"],
+                     "planned_repairs": pred["planned_repairs"], "cost_per_pump_year": pred["cost_per_pump_year"],
+                     "saving_vs_run_to_failure": round(1 - pred["cost_per_pump_year"] / rtf["cost_per_pump_year"], 4),
+                     "saving_vs_fixed_interval": round(1 - pred["cost_per_pump_year"] / fixed["cost_per_pump_year"], 4),
+                     "median_days_of_life_left_at_repair": pred["median_days_of_life_left_at_repair"]})
+    return rows
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--assets", type=int, default=500)
     ap.add_argument("--cost-planned", type=float, default=4_000, help="planned bearing/seal job, CAD")
     ap.add_argument("--cost-failure", type=float, default=30_000, help="unplanned failure incl. downtime, CAD")
     ap.add_argument("--repeats", type=int, default=10, help="pump splits for the robustness check (0 to skip)")
+    ap.add_argument("--lead-days", type=int, default=0, help="days from a predictive alert to the repair")
+    ap.add_argument("--lead-sweep", default="0,7,14,30,45,60", help="comma-separated lead times to compare ('' to skip)")
     ap.add_argument("--out", default="reports")
     a = ap.parse_args(argv)
     cp, cf = a.cost_planned, a.cost_failure
@@ -82,7 +103,7 @@ def main(argv=None):
     assets, tele = generate(a.assets)
     t = features(tele)
     y = label(t, assets)
-    main_run = run(assets, t, y, cp, cf, split_seed=1)
+    main_run = run(assets, t, y, cp, cf, split_seed=1, lead_days=a.lead_days)
     unweighted = run(assets, t, y, cp, cf, split_seed=1, reweight=False)["risk"]
     clf, te, surv = main_run["clf"], main_run["te"], main_run["surv"]
 
@@ -93,6 +114,8 @@ def main(argv=None):
         f"risk_model_{HORIZON}d_holdout_without_sampling_weights": unweighted,
         "policies_on_holdout_pumps": main_run["results"],
     }
+    if a.lead_sweep:
+        report["predictive_vs_repair_lead_time"] = lead_time_sweep(assets, t, y, cp, cf, [int(x) for x in a.lead_sweep.split(",")])
     if a.repeats:
         report["robustness_across_splits"] = robustness(assets, t, y, cp, cf, a.repeats)
     out = Path(a.out)

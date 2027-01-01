@@ -2,16 +2,21 @@
 
 Each pump life is replayed day by day. A policy may intervene (planned repair,
 cost Cp) before the pump fails; otherwise the failure costs Cf (emergency
-repair, lost production, possible secondary damage)."""
+repair, lost production, possible secondary damage).
+
+A condition-based alert is not a repair: parts have to be picked and a crew
+booked. ``lead_days`` delays the planned repair after the trigger; a pump that
+fails inside that window still costs Cf."""
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 
 
-def simulate(trigger_day: pd.Series, assets: pd.DataFrame, cp: float, cf: float) -> dict:
-    """trigger_day: first age at which the policy would intervene (NaN = never)."""
-    a = assets.set_index("asset_id").join(trigger_day.rename("trigger"))
+def simulate(trigger_day: pd.Series, assets: pd.DataFrame, cp: float, cf: float, lead_days: int = 0) -> dict:
+    """trigger_day: first age at which the policy would intervene (NaN = never).
+    lead_days: days between the trigger and the planned repair actually happening."""
+    a = assets.set_index("asset_id").join((trigger_day + lead_days).rename("trigger"))
     planned = a["trigger"].notna() & (a["trigger"] < a["life_days"])
     failures = (~planned) & (a["failed"] == 1)
     days = np.where(planned, a["trigger"], a["life_days"]).sum()
